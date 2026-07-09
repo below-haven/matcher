@@ -25,6 +25,7 @@ import matcher.gui.MatcherGui;
 import matcher.model.NameType;
 import matcher.model.classifier.ClassClassifier;
 import matcher.model.classifier.ClassifierLevel;
+import matcher.model.classifier.ClassifierUtil;
 import matcher.model.classifier.FieldClassifier;
 import matcher.model.classifier.MethodClassifier;
 import matcher.model.classifier.MethodVarClassifier;
@@ -737,7 +738,8 @@ public class MatchPaneDst extends SplitPane implements IFwdGuiComponent, ISelect
 				return;
 			} else if (newSrcSelection instanceof ClassInstance) { // unmatched class or no member/method var selected
 				ClassInstance cls = (ClassInstance) newSrcSelection;
-				ranker = () -> ClassClassifier.rankParallel(cls, cmpClasses.toArray(new ClassInstance[0]), matchLevel, env, maxMismatch);
+				ranker = () -> ClassClassifier.rankParallel(cls, cmpClasses.toArray(new ClassInstance[0]),
+						matchLevel, env, maxMismatch, MatchPaneDst::checkClassCandidate);
 			} else if (newSrcSelection instanceof MethodInstance) { // unmatched method or no method var selected
 				MethodInstance method = (MethodInstance) newSrcSelection;
 				ranker = () -> MethodClassifier.rankPotentialMatches(method, method.getCls().getMatch().getMethods(), matchLevel, env, maxMismatch);
@@ -796,6 +798,19 @@ public class MatchPaneDst extends SplitPane implements IFwdGuiComponent, ISelect
 		private int taskId;
 		private Matchable<?> oldSrcSelection;
 		private Matchable<?> oldDstSelection;
+	}
+
+	private static boolean checkClassCandidate(ClassInstance src, ClassInstance dst) {
+		if (ClassifierUtil.checkPotentialEquality(src, dst)) return true;
+		if (!src.isReal() || !dst.isReal() || !src.isMatchable() || !dst.isMatchable()) return false;
+		if (src.isArray() || dst.isArray()) return false;
+
+		ClassInstance srcOuter = src.getOuterClass();
+		ClassInstance dstOuter = dst.getOuterClass();
+
+		return srcOuter != null
+				&& dstOuter != null
+				&& ClassifierUtil.checkPotentialEquality(srcOuter, dstOuter);
 	}
 
 	private final MatcherGui gui;
