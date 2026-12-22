@@ -40,12 +40,15 @@ public class SourcecodeTab extends WebViewTab {
 			onMethodSelect((MethodInstance) selectedMember);
 		} else if (selectedMember instanceof FieldInstance) {
 			onFieldSelect((FieldInstance) selectedMember);
+		} else {
+			clearSelection();
 		}
 	}
 
 	@Override
 	public void onClassSelect(ClassInstance cls) {
 		selectedClass = cls;
+		if (selectedMember != null && selectedMember.getCls() != cls) selectedMember = null;
 		if (updateNeeded == UPDATE_NONE) updateNeeded = UPDATE_RESET;
 		if (tabSelected) update();
 	}
@@ -129,6 +132,10 @@ public class SourcecodeTab extends WebViewTab {
 			if (updateNeeded == UPDATE_REFRESH && prevScroll > 0) {
 				setScrollTop(prevScroll);
 			}
+
+			// Selection events commonly arrive while "decompiling..." is loaded.
+			// Re-apply after the real document load so the request cannot be lost.
+			selectCurrentMember();
 		}
 
 		updateNeeded = UPDATE_NONE;
@@ -138,8 +145,12 @@ public class SourcecodeTab extends WebViewTab {
 	public void onMethodSelect(MethodInstance method) {
 		selectedMember = method;
 
-		if (tabSelected && method != null) {
-			select(HtmlUtil.getId(method));
+		if (tabSelected) {
+			if (method != null) {
+				select(HtmlUtil.getId(method));
+			} else {
+				clearSelection();
+			}
 		}
 	}
 
@@ -147,8 +158,22 @@ public class SourcecodeTab extends WebViewTab {
 	public void onFieldSelect(FieldInstance field) {
 		selectedMember = field;
 
-		if (tabSelected && field != null) {
-			select(HtmlUtil.getId(field));
+		if (tabSelected) {
+			if (field != null) {
+				select(HtmlUtil.getId(field));
+			} else {
+				clearSelection();
+			}
+		}
+	}
+
+	private void selectCurrentMember() {
+		if (selectedMember == null || selectedMember.getCls() != selectedClass) return;
+
+		if (selectedMember instanceof MethodInstance) {
+			select(HtmlUtil.getId((MethodInstance) selectedMember));
+		} else if (selectedMember instanceof FieldInstance) {
+			select(HtmlUtil.getId((FieldInstance) selectedMember));
 		}
 	}
 

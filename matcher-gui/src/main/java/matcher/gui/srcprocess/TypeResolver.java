@@ -7,12 +7,11 @@ import java.util.Map;
 
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
+import com.github.javaparser.ast.Modifier.Keyword;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.CallableDeclaration;
-import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.EnumConstantDeclaration;
-import com.github.javaparser.ast.body.EnumDeclaration;
 import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.TypeDeclaration;
 import com.github.javaparser.ast.body.VariableDeclarator;
@@ -73,7 +72,7 @@ class TypeResolver {
 		int pkgEnd = sb.length();
 
 		do {
-			if (node instanceof ClassOrInterfaceDeclaration || node instanceof EnumDeclaration) {
+			if (node instanceof TypeDeclaration<?>) {
 				TypeDeclaration<?> typeDecl = (TypeDeclaration<?>) node;
 
 				String namePart = typeDecl.getName().getIdentifier();
@@ -105,6 +104,7 @@ class TypeResolver {
 		}
 
 		for (Parameter p : methodDecl.getParameters()) {
+			if (p.isVarArgs()) sb.append('[');
 			sb.append(toDesc(p.getType(), rootCls));
 		}
 
@@ -125,7 +125,101 @@ class TypeResolver {
 			name = sanitizer.decodeName(methodDecl.getName().getIdentifier());
 		}
 
-		return cls.getMethod(name, desc, nameType);
+		MethodInstance exact = cls.getMethod(name, desc, nameType);
+		if (exact != null) return exact;
+
+		// CFR omits compiler-generated constructor parameters (the outer instance,
+		// captured values, enum name/ordinal) and generic source types do not always
+		// reconstruct to their erased bytecode descriptors. Rank same-name candidates
+		// by the declaration types instead of rejecting these valid declarations.
+		boolean constructor = methodDecl instanceof ConstructorDeclaration;
+		boolean sourceStatic = methodDecl.hasModifier(Keyword.STATIC);
+		MethodInstance candidate = null;
+		int candidateScore = Integer.MIN_VALUE;
+
+		for (MethodInstance method : cls.getMethods()) {
+			if (!name.equals(method.getName(nameType))) continue;
+			if (!constructor && method.isStatic() != sourceStatic) continue;
+
+			int score = scoreMethod(methodDecl, method, constructor);
+			if (score < candidateScore) continue;
+
+			if (score > candidateScore) {
+				candidate = method;
+				candidateScore = score;
+			} else if (score != Integer.MIN_VALUE) {
+				candidate = null;
+			}
+		}
+
+		return candidate;
+	}
+
+	private <T extends CallableDeclaration<T> & NodeWithParameters<T>> int scoreMethod(
+			T declaration, MethodInstance method, boolean constructor) {
+		int sourceArgCount = declaration.getParameters().size();
+		int bytecodeArgCount = method.getArgs().length;
+		if (!constructor && sourceArgCount != bytecodeArgCount) return Integer.MIN_VALUE;
+		if (constructor && sourceArgCount > bytecodeArgCount) return Integer.MIN_VALUE;
+
+		int bestScore = Integer.MIN_VALUE;
+		int lastOffset = constructor ? bytecodeArgCount - sourceArgCount : 0;
+
+		for (int offset = 0; offset <= lastOffset; offset++) {
+			int score = -(bytecodeArgCount - sourceArgCount);
+
+			for (int i = 0; i < sourceArgCount; i++) {
+				int typeScore = scoreType(declaration.getParameter(i).getType(), method.getArg(offset + i).getType());
+				if (typeScore == Integer.MIN_VALUE) {
+					score = Integer.MIN_VALUE;
+					break;
+				}
+
+				score += typeScore;
+			}
+
+			if (score > bestScore) bestScore = score;
+		}
+
+		if (!constructor && declaration instanceof NodeWithType<?, ?>) {
+			int returnScore = scoreType(((NodeWithType<?, ?>) declaration).getType(), method.getRetType());
+			if (returnScore == Integer.MIN_VALUE) return Integer.MIN_VALUE;
+			bestScore += returnScore;
+		}
+
+		return bestScore;
+	}
+
+	private int scoreType(Type sourceType, ClassInstance bytecodeType) {
+		String sourceDesc = toDesc(sourceType, rootCls);
+		String bytecodeDesc = getDesc(bytecodeType);
+		if (sourceDesc.equals(bytecodeDesc)) return 8;
+
+		int sourceDims = getArrayDimensions(sourceDesc);
+		int bytecodeDims = bytecodeType.getArrayDimensions();
+		if (sourceDims != bytecodeDims) return Integer.MIN_VALUE;
+
+		char sourceKind = sourceDesc.charAt(sourceDims);
+		char bytecodeKind = bytecodeDesc.charAt(bytecodeDims);
+
+		// Different primitive types are conclusive. Different reference names may be a
+		// generic erasure or an unavailable dependency, so retain them as a weak match.
+		if (sourceKind != 'L' || bytecodeKind != 'L') return sourceKind == bytecodeKind ? 2 : Integer.MIN_VALUE;
+		return 1;
+	}
+
+	private String getDesc(ClassInstance cls) {
+		if (cls.isPrimitive()) return cls.getId();
+
+		String name = cls.getName(nameType);
+		if (name == null) return cls.getId();
+		return cls.isArray() ? name : ClassInstance.getId(name);
+	}
+
+	private static int getArrayDimensions(String desc) {
+		int ret = 0;
+		while (ret < desc.length() && desc.charAt(ret) == '[') ret++;
+		return ret;
 	}
 
 	public FieldInstance getField(VariableDeclarator var) {
@@ -135,7 +229,8 @@ class TypeResolver {
 		String name = sanitizer.decodeName(var.getName().getIdentifier());
 		String desc = toDesc(var.getType(), rootCls);
 
-		return cls.getField(name, desc, nameType);
+		FieldInstance exact = cls.getField(name, desc, nameType);
+		return exact != null ? exact : cls.getField(name, null, nameType);
 	}
 
 	public FieldInstance getField(EnumConstantDeclaration var) {

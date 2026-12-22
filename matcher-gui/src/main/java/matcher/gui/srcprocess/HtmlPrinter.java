@@ -27,17 +27,18 @@ import static com.github.javaparser.utils.PositionUtils.sortByBeginPosition;
 import static com.github.javaparser.utils.Utils.isNullOrEmpty;
 
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import com.github.javaparser.ast.ArrayCreationLevel;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Modifier;
-import com.github.javaparser.ast.Modifier.Keyword;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.PackageDeclaration;
@@ -54,7 +55,6 @@ import com.github.javaparser.ast.body.InitializerDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.RecordDeclaration;
-import com.github.javaparser.ast.body.TypeDeclaration;
 import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.comments.BlockComment;
 import com.github.javaparser.ast.comments.Comment;
@@ -132,7 +132,10 @@ import com.github.javaparser.printer.configuration.Indentation;
 import com.github.javaparser.printer.configuration.Indentation.IndentType;
 import com.github.javaparser.utils.Utils;
 
+import matcher.model.NameType;
+import matcher.model.type.ClassInstance;
 import matcher.model.type.FieldInstance;
+import matcher.model.type.MemberInstance;
 import matcher.model.type.MethodInstance;
 
 public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
@@ -155,27 +158,15 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 
 	@Override
 	protected void printMembers(final NodeList<BodyDeclaration<?>> members, final Void arg) {
-		List<BodyDeclaration<?>> sortedMembers = new ArrayList<>(members);
-		sortedMembers.sort(Comparator
-				.comparingInt(HtmlPrinter::getTypeIdx)
-				.thenComparing((a, b) -> {
-					// move instance methods after constructors
-					if (a.isConstructorDeclaration() && b.isMethodDeclaration() && !((MethodDeclaration) b).hasModifier(Keyword.STATIC)) {
-						return -1;
-					} else if (b.isConstructorDeclaration() && a.isMethodDeclaration() && !((MethodDeclaration) a).hasModifier(Keyword.STATIC)) {
-						return 1;
-					} else {
-						return 0;
-					}
-				}));
-
 		BodyDeclaration<?> prev = null;
 
-		for (final BodyDeclaration<?> member : sortedMembers) {
+		// Preserve the decompiler's order. Besides being easier to compare with tools
+		// such as Recaf, this keeps declarations near the top instead of moving every
+		// field below every method and preserves initializer execution order exactly.
+		for (final BodyDeclaration<?> member : members) {
 			if (prev != null
 					&& (!prev.isFieldDeclaration()
-							|| !member.isFieldDeclaration()
-							|| ((FieldDeclaration) prev).hasModifier(Keyword.STATIC) && !((FieldDeclaration) member).hasModifier(Keyword.STATIC))) {
+							|| !member.isFieldDeclaration())) {
 				printer.println();
 			}
 
@@ -183,29 +174,6 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 			printer.println();
 
 			prev = member;
-		}
-	}
-
-	private static int getTypeIdx(BodyDeclaration<?> decl) {
-		// order: enum-cst mth/ctor/annotation static-init/static-field inst-init/inst-field inst-type static-type
-		// note: static-init <-> fields and inst-init <-> inst-field can't be reordered with each other as their order determines execution order
-
-		if (decl.isEnumConstantDeclaration()) {
-			return 0;
-		} else if (decl.isAnnotationMemberDeclaration() || decl.isCallableDeclaration() || decl.isCompactConstructorDeclaration()) {
-			return 1;
-		} else if (decl.isFieldDeclaration()) {
-			return ((FieldDeclaration) decl).hasModifier(Keyword.STATIC) ? 2 : 3;
-		} else if (decl.isInitializerDeclaration()) {
-			return ((InitializerDeclaration) decl).isStatic() ? 2 : 3;
-		} else if (decl.isTypeDeclaration()) {
-			if (decl.isClassOrInterfaceDeclaration() && ((ClassOrInterfaceDeclaration) decl).isInterface() || ((TypeDeclaration<?>) decl).isStatic()) {
-				return 5;
-			} else {
-				return 4;
-			}
-		} else {
-			throw new RuntimeException("unknown body decl type: "+decl.getClass().getName());
 		}
 	}
 
@@ -540,9 +508,6 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 	public void visit(final FieldDeclaration n, final Void arg) {
 		printOrphanCommentsBeforeThisChildNode(n);
 
-		boolean singleVar = n.getVariables().size() == 1;
-		boolean hasSingleField = singleVar && fieldStart(n.getVariable(0));
-
 		printComment(n.getComment(), arg);
 		printMemberAnnotations(n.getAnnotations(), arg);
 		printModifiers(n.getModifiers());
@@ -561,11 +526,7 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		for (final Iterator<VariableDeclarator> i = n.getVariables().iterator(); i.hasNext(); ) {
 			final VariableDeclarator var = i.next();
 
-			boolean hasField = !singleVar && fieldStart(var);
-
 			var.accept(this, arg);
-
-			if (hasField) printer.print("</span>");
 
 			if (i.hasNext()) {
 				printer.print(", ");
@@ -573,22 +534,6 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		}
 
 		printer.print(";");
-
-		if (hasSingleField) printer.print("</span>");
-	}
-
-	private boolean fieldStart(VariableDeclarator var) {
-		FieldInstance field = typeResolver.getField(var);
-
-		if (field != null) {
-			printer.print("<span id=\"");
-			printer.print(HtmlUtil.getId(field));
-			printer.print("\">");
-
-			return true;
-		} else {
-			return false;
-		}
 	}
 
 	@Override
@@ -597,10 +542,18 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		printComment(n.getComment(), arg);
 
 		boolean isField = n.getParentNode().orElse(null) instanceof FieldDeclaration;
+		FieldInstance field = isField ? typeResolver.getField(n) : null;
+		if (field != null) renderedFields.add(field);
 
 		printer.print("<span class=\"");
 		printer.print(isField ? "field" : "variable");
-		printer.print("\">");
+		printer.print("\"");
+		if (field != null) {
+			printer.print(" id=\"");
+			printer.print(HtmlUtil.getId(field));
+			printer.print("\"");
+		}
+		printer.print(">");
 		n.getName().accept(this, arg);
 		printer.print("</span>");
 
@@ -984,9 +937,7 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		MethodInstance method = typeResolver.getMethod(n);
 
 		if (method != null) {
-			printer.print("<span id=\"");
-			printer.print(HtmlUtil.getId(method));
-			printer.print("\">");
+			renderedMethods.add(method);
 		}
 
 		printComment(n.getComment(), arg);
@@ -998,7 +949,7 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 			printer.print(" ");
 		}
 
-		printer.print("<span class=\"method-name\">");
+		printMethodNameStart(method);
 		n.getName().accept(this, arg);
 		printer.print("</span>");
 
@@ -1039,10 +990,6 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 
 		printer.print(" ");
 		n.getBody().accept(this, arg);
-
-		if (method != null) {
-			printer.print("</span>");
-		}
 	}
 
 	@Override
@@ -1085,9 +1032,7 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		MethodInstance method = typeResolver.getMethod(n);
 
 		if (method != null) {
-			printer.print("<span id=\"");
-			printer.print(HtmlUtil.getId(method));
-			printer.print("\">");
+			renderedMethods.add(method);
 		}
 
 		printOrphanCommentsBeforeThisChildNode(n);
@@ -1103,7 +1048,7 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		n.getType().accept(this, arg);
 		printer.print(" ");
 
-		printer.print("<span class=\"method-name\">");
+		printMethodNameStart(method);
 		n.getName().accept(this, arg);
 		printer.print("</span>");
 
@@ -1149,9 +1094,6 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 			n.getBody().get().accept(this, arg);
 		}
 
-		if (method != null) {
-			printer.print("</span>");
-		}
 	}
 
 	@Override
@@ -1397,15 +1339,19 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		FieldInstance field = typeResolver.getField(n);
 
 		if (field != null) {
-			printer.print("<span id=\"");
-			printer.print(HtmlUtil.getId(field));
-			printer.print("\">");
+			renderedFields.add(field);
 		}
 
 		printComment(n.getComment(), arg);
 		printMemberAnnotations(n.getAnnotations(), arg);
 
-		printer.print("<span class=\"enum-constant\">");
+		printer.print("<span class=\"enum-constant\"");
+		if (field != null) {
+			printer.print(" id=\"");
+			printer.print(HtmlUtil.getId(field));
+			printer.print("\"");
+		}
+		printer.print(">");
 		n.getName().accept(this, arg);
 		printer.print("</span>");
 
@@ -1421,7 +1367,6 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 			printer.println("}");
 		}
 
-		if (field != null) printer.print("</span>");
 	}
 
 	@Override
@@ -2006,8 +1951,95 @@ public class HtmlPrinter extends DefaultPrettyPrinterVisitor {
 		return parent.getChildNodes().get(idx + 1);
 	}
 
+	private void printMethodNameStart(MethodInstance method) {
+		printer.print("<span class=\"method-name\"");
+		if (method != null) {
+			printer.print(" id=\"");
+			printer.print(HtmlUtil.getId(method));
+			printer.print("\"");
+		}
+		printer.print(">");
+	}
+
+	/**
+	 * CFR legitimately represents some bytecode members as source constructs (record
+	 * components, captured values, enum machinery), and may omit malformed members.
+	 * Keep those members visible and navigable without pretending they were part of
+	 * the Java source CFR produced.
+	 */
+	public String getUnrepresentedMembersHtml(ClassInstance cls, NameType nameType) {
+		StringBuilder unindexed = new StringBuilder();
+		StringBuilder jvmOnly = new StringBuilder();
+
+		for (FieldInstance field : cls.getFields()) {
+			if (!renderedFields.contains(field)) {
+				appendUnrepresentedMember(isJvmOnly(field) ? jvmOnly : unindexed, field, nameType);
+			}
+		}
+
+		for (MethodInstance method : cls.getMethods()) {
+			if (!renderedMethods.contains(method)) {
+				appendUnrepresentedMember(isJvmOnly(method) ? jvmOnly : unindexed, method, nameType);
+			}
+		}
+
+		StringBuilder ret = new StringBuilder();
+		appendMemberSection(ret, "Decompiler declarations Matcher could not index", unindexed);
+		appendMemberSection(ret, "JVM-only declarations hidden by the decompiler", jvmOnly);
+		return ret.toString();
+	}
+
+	public static String getUnindexedMembersHtml(ClassInstance cls, NameType nameType) {
+		StringBuilder members = new StringBuilder();
+		for (FieldInstance field : cls.getFields()) appendUnrepresentedMember(members, field, nameType);
+		for (MethodInstance method : cls.getMethods()) appendUnrepresentedMember(members, method, nameType);
+
+		StringBuilder ret = new StringBuilder();
+		appendMemberSection(ret, "Source indexing failed; bytecode navigation fallback", members);
+		return ret.toString();
+	}
+
+	private static void appendMemberSection(StringBuilder out, String label, StringBuilder members) {
+		if (members.length() == 0) return;
+
+		out.append("\n\n<div class=\"bytecode-members\"><span class=\"comment\">// ");
+		out.append(label).append("</span>\n").append(members).append("</div>");
+	}
+
+	private static boolean isJvmOnly(MemberInstance<?> member) {
+		if (member.isSynthetic() || member.getLinkedRecordComponent(null) != null) return true;
+		return member instanceof MethodInstance
+				&& (member.getName().equals("<clinit>") || ((MethodInstance) member).isBridge());
+	}
+
+	private static void appendUnrepresentedMember(StringBuilder out, MemberInstance<?> member, NameType nameType) {
+		String id;
+
+		if (member instanceof FieldInstance) {
+			id = HtmlUtil.getId((FieldInstance) member);
+		} else {
+			id = HtmlUtil.getId((MethodInstance) member);
+		}
+
+		String desc = member.getDesc(nameType);
+		if (desc == null) desc = member.getDesc();
+		String name = member.getName(nameType);
+		if (name == null) name = member.getName();
+
+		out.append("<div id=\"").append(id).append("\" class=\"bytecode-member\">");
+		out.append("<span class=\"comment\">// ");
+		if (member.isSynthetic()) out.append("synthetic ");
+		out.append(member instanceof FieldInstance ? "field " : "method ");
+		out.append("</span><span class=\"");
+		out.append(member instanceof FieldInstance ? "field" : "method-name");
+		out.append("\">").append(HtmlUtil.escape(name)).append("</span>");
+		out.append(" <span class=\"comment\">").append(HtmlUtil.escape(desc)).append("</span></div>\n");
+	}
+
 	private static Pattern RTRIM = Pattern.compile("\\s+$");
 	protected final TypeResolver typeResolver;
 	protected boolean instantiationAhead;
 	protected int recursionCounter;
+	private final Set<FieldInstance> renderedFields = Collections.newSetFromMap(new IdentityHashMap<>());
+	private final Set<MethodInstance> renderedMethods = Collections.newSetFromMap(new IdentityHashMap<>());
 }

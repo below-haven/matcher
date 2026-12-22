@@ -99,7 +99,9 @@ public class SrcDecorator {
 				continue;
 			}
 
-			throw new SrcParseException(result.getProblems(), src);
+			SrcParseException exception = new SrcParseException(result.getProblems(), src);
+			Matcher.LOGGER.warn("Unable to parse decompiled source for {}, using raw source view: {}", cls, exception.problems);
+			return HtmlUtil.escape(src) + HtmlPrinter.getUnindexedMembersHtml(cls, nameType);
 		}
 
 		TypeResolver resolver = new TypeResolver();
@@ -110,7 +112,7 @@ public class SrcDecorator {
 		HtmlPrinter printer = new HtmlPrinter(resolver);
 		cu.accept(printer, null);
 
-		return printer.toString();
+		return printer.toString() + printer.getUnrepresentedMembersHtml(cls, nameType);
 	}
 
 	public static class SrcParseException extends RuntimeException {

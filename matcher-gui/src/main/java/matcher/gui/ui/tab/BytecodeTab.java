@@ -36,12 +36,15 @@ public class BytecodeTab extends WebViewTab {
 			onMethodSelect((MethodInstance) selectedMember);
 		} else if (selectedMember instanceof FieldInstance) {
 			onFieldSelect((FieldInstance) selectedMember);
+		} else {
+			clearSelection();
 		}
 	}
 
 	@Override
 	public void onClassSelect(ClassInstance cls) {
 		selectedClass = cls;
+		if (selectedMember != null && selectedMember.getCls() != cls) selectedMember = null;
 		if (updateNeeded == 0) updateNeeded = 1;
 		if (tabSelected) update();
 	}
@@ -88,8 +91,12 @@ public class BytecodeTab extends WebViewTab {
 	public void onMethodSelect(MethodInstance method) {
 		selectedMember = method;
 
-		if (tabSelected && method != null) {
-			select(HtmlUtil.getId(method));
+		if (tabSelected) {
+			if (method != null) {
+				select(HtmlUtil.getId(method));
+			} else {
+				clearSelection();
+			}
 		}
 	}
 
@@ -97,8 +104,12 @@ public class BytecodeTab extends WebViewTab {
 	public void onFieldSelect(FieldInstance field) {
 		selectedMember = field;
 
-		if (tabSelected && field != null) {
-			select(HtmlUtil.getId(field));
+		if (tabSelected) {
+			if (field != null) {
+				select(HtmlUtil.getId(field));
+			} else {
+				clearSelection();
+			}
 		}
 	}
 

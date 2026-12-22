@@ -19,3 +19,12 @@
 	margin: 0.8em 1em 0em 0.8em;
 	tab-size: 4;
 }
+
+.code .bytecode-members {
+	display: block;
+	margin-top: 1.5em;
+}
+
+.code .bytecode-member {
+	display: block;
+}

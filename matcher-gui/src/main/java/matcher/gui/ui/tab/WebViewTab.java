@@ -11,10 +11,12 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Queue;
 
+import javafx.application.Platform;
 import javafx.concurrent.Worker.State;
 import javafx.scene.control.Tab;
 import javafx.scene.web.WebView;
 
+import matcher.core.Matcher;
 import matcher.gui.MatcherGui;
 import matcher.gui.srcprocess.HtmlUtil;
 import matcher.gui.ui.IGuiComponent;
@@ -25,9 +27,11 @@ abstract class WebViewTab extends Tab implements IGuiComponent.Selectable {
 		super(text);
 
 		this.template = readTemplate(templatePath);
+		webView.setCache(false);
 
 		webView.getEngine().getLoadWorker().stateProperty().addListener((observable, oldValue, newValue) -> {
 			if (newValue == State.SUCCEEDED) {
+				loadPending = false;
 				Runnable r;
 
 				while ((r = pendingWebViewTasks.poll()) != null) {
@@ -47,23 +51,79 @@ abstract class WebViewTab extends Tab implements IGuiComponent.Selectable {
 		html = template.replace("%text%", html)
 				.replace("%theme_path%", MatcherGui.getThemeCss(Config.getTheme()).toExternalForm());
 
-		//Matcher.LOGGER.debug(html);
+		// loadContent may leave the worker in SUCCEEDED until its next pulse. Mark
+		// the load eagerly so navigation requested immediately afterwards is queued
+		// for the new document rather than executed against the old one.
+		contentGeneration++;
+		loadPending = true;
 		webView.getEngine().loadContent(html);
 	}
 
 	protected void select(String anchorId) {
-		addWebViewTask(() -> webView.getEngine().executeScript("var newAnchor = document.getElementById('"+anchorId+"');"
-				+ "if (newAnchor !== null) document.body.scrollTop = newAnchor.getBoundingClientRect().top + window.scrollY;"
-				+ "if (window.hasOwnProperty('anchorElem') && window.anchorElem !== null) window.anchorElem.classList.remove('selected');"
-				+ "if (newAnchor !== null) newAnchor.classList.add('selected');"
-				+ "window.anchorElem = newAnchor;"));
+		final int requestedGeneration = contentGeneration;
+
+		addWebViewTask(() -> {
+			Object result = webView.getEngine().executeScript("(function() {"
+				+ "var newAnchor = document.getElementById('"+anchorId+"');"
+				+ clearSelectionScript
+				+ "if (newAnchor !== null) {"
+				+ "newAnchor.classList.add('selected');"
+				+ "var highlightRange = document.createRange();"
+				+ "highlightRange.selectNodeContents(newAnchor);"
+				+ "if (nativeSelection !== null) nativeSelection.addRange(highlightRange);"
+				+ "window.getComputedStyle(newAnchor).backgroundColor;"
+				+ "newAnchor.getBoundingClientRect();"
+				+ "var scrollRoot = document.scrollingElement || document.documentElement || document.body;"
+				+ "var requestedScrollTop = Math.max(0, newAnchor.getBoundingClientRect().top + scrollRoot.scrollTop - 16);"
+				+ "newAnchor.scrollIntoView(true);"
+				+ "scrollRoot.scrollTop = requestedScrollTop;"
+				+ "window.scrollTo(0, requestedScrollTop);"
+				+ "document.body.getBoundingClientRect();"
+				+ "}"
+				+ "window.anchorElem = newAnchor;"
+				+ "return newAnchor !== null;"
+				+ "})()");
+
+			if (!Boolean.TRUE.equals(result)) {
+				Matcher.LOGGER.warn("WebView '{}' could not find {} (requested document {}, current document {})",
+						getText(), anchorId, requestedGeneration, contentGeneration);
+			}
+
+			invalidateRendering();
+		});
+	}
+
+	protected void clearSelection() {
+		addWebViewTask(() -> {
+			webView.getEngine().executeScript("(function() {"
+				+ clearSelectionScript
+				+ "document.body.getBoundingClientRect();"
+				+ "})()");
+			invalidateRendering();
+		});
+	}
+
+	private void invalidateRendering() {
+		int generation = ++renderInvalidationGeneration;
+		if (Double.isNaN(repaintBaseZoom)) repaintBaseZoom = webView.getZoom();
+		webView.setZoom(webView.getZoom() == repaintBaseZoom ? repaintBaseZoom + repaintZoomDelta : repaintBaseZoom);
+		webView.requestLayout();
+
+		Platform.runLater(() -> {
+			if (generation != renderInvalidationGeneration) return;
+
+			webView.setZoom(repaintBaseZoom);
+			repaintBaseZoom = Double.NaN;
+			webView.requestLayout();
+		});
 	}
 
 	protected double getScrollTop() {
 		Object result;
 
 		if (webView.getEngine().getLoadWorker().getState() == State.SUCCEEDED
-				&& (result = webView.getEngine().executeScript("document.body.scrollTop")) instanceof Number) {
+				&& !loadPending
+				&& (result = webView.getEngine().executeScript("(document.scrollingElement || document.documentElement || document.body).scrollTop")) instanceof Number) {
 			return ((Number) result).doubleValue();
 		} else {
 			return 0;
@@ -71,11 +131,11 @@ abstract class WebViewTab extends Tab implements IGuiComponent.Selectable {
 	}
 
 	protected void setScrollTop(double value) {
-		addWebViewTask(() -> webView.getEngine().executeScript("document.body.scrollTop = "+value));
+		addWebViewTask(() -> webView.getEngine().executeScript("(document.scrollingElement || document.documentElement || document.body).scrollTop = "+value));
 	}
 
 	private void addWebViewTask(Runnable r) {
-		if (webView.getEngine().getLoadWorker().getState() == State.SUCCEEDED) {
+		if (!loadPending && webView.getEngine().getLoadWorker().getState() == State.SUCCEEDED) {
 			r.run();
 		} else {
 			pendingWebViewTasks.add(r);
@@ -111,4 +171,14 @@ abstract class WebViewTab extends Tab implements IGuiComponent.Selectable {
 	private final String template;
 	private final WebView webView = new WebView();
 	private final Queue<Runnable> pendingWebViewTasks = new ArrayDeque<>();
+	private boolean loadPending;
+	private double repaintBaseZoom = Double.NaN;
+	private int contentGeneration;
+	private int renderInvalidationGeneration;
+	private static final String clearSelectionScript = "var selectedAnchors = document.querySelectorAll('.selected');"
+			+ "for (var i = 0; i < selectedAnchors.length; i++) selectedAnchors[i].classList.remove('selected');"
+			+ "var nativeSelection = window.getSelection();"
+			+ "if (nativeSelection !== null) nativeSelection.removeAllRanges();"
+			+ "window.anchorElem = null;";
+	private static final double repaintZoomDelta = 0.000001;
 }
